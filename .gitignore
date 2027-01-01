@@ -9,3 +9,14 @@ node_modules/
 # Private transaction intent, including custom local data directories.
 nagi-market-transaction-v1.json
 nagi-market-transaction-v1.json.tmp
+
+# Private market SQLite files and rollback/WAL sidecars (also custom directories).
+nagi-market-v1.sqlite
+nagi-market-v1.sqlite-journal
+nagi-market-v1.sqlite-wal
+nagi-market-v1.sqlite-shm
+
+# Private writer lock and stale-lock recovery evidence.
+nagi-data-writer-v1.lock*
+nagi-storage-migration-v1.incomplete
+nagi-storage-migration-v1.incomplete.tmp

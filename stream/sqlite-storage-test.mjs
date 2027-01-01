@@ -11,6 +11,9 @@ import {openSqliteMarketStorage} from "./sqlite-market-storage.mjs";
 import {SQLITE_FILE,INCOMPLETE_FILE,JSON_JOURNAL,INVERSE_FILE,REGIONS_FILE} from "./storage-layout.mjs";
 import {acquireDataLock} from "./data-dir-lock.mjs";
 import {createMarketEngine} from "./market-engine.mjs";
+import {createTwitchServer} from "./twitch-server.mjs";
+import {once} from "node:events";
+import http from "node:http";
 import {activeLots} from "./lots.mjs";
 const require=createRequire(import.meta.url);
 let DatabaseSync;
@@ -29,7 +32,9 @@ if(mode==="child"){
 const root=mkdtempSync(join(tmpdir(),"hs-sqlite-storage-"));
 try{
  const missing=join(root,"missing");assert.throws(()=>createStore(missing,{backend:"sqlite"}));assert(!existsSync(missing));
- const init=join(root,"init");migrateStorage("init-sqlite",null,init);
+ const init=join(root,"init");
+ const initCLI=spawnSync(process.execPath,[fileURLToPath(new URL("./storage-migrate.mjs",import.meta.url)),"init-sqlite",init],{encoding:"utf8"});
+ assert.equal(initCLI.status,0,initCLI.stderr);assert(initCLI.stdout.includes("離線移轉完成"));
  assert.throws(()=>createStore(init,{backend:"json"}),/SQLite/);
  assert.throws(()=>migrateStorage("init-sqlite",null,init));
  const initialized=createStore(init,{backend:"sqlite",clock});assert.equal(initialized.readInitialState().ledger.broadcasterId,undefined);initialized.close();
@@ -125,6 +130,28 @@ try{
  const restarted=createStore(engineSql,{backend:"sqlite",clock:()=>now}),restart=restarted.readInitialState();
  assert(!restart.ledger.events["r:fault"]);assert.equal(activeLots(restart.ledger).reduce((n,r)=>n+r.units,0),20);
  restarted.close();
+ // Real Twitch host HTTP read routes over the identical two persisted stores.
+ // No timers, real network or production input. Verify store close releases lock.
+ async function actualRoutes(dir,backend){
+  const old=process.env.NAGI_STORAGE_BACKEND;
+  let app;
+  try{
+   process.env.NAGI_STORAGE_BACKEND=backend;
+   app=createTwitchServer({dir,clock:()=>now,fetchFn:async()=>{throw Error("unexpected external fetch")}});
+  }finally{if(old===undefined)delete process.env.NAGI_STORAGE_BACKEND;else process.env.NAGI_STORAGE_BACKEND=old}
+  app.server.listen(0,"127.0.0.1");await once(app.server,"listening");
+  try{
+   const get=path=>new Promise((resolve,reject)=>{
+    const req=http.get({host:"127.0.0.1",port:app.server.address().port,path,headers:{host:"localhost:8789"}},res=>{
+     let body="";res.setEncoding("utf8");res.on("data",part=>body+=part);res.on("end",()=>resolve({status:res.statusCode,body}));
+    });req.on("error",reject)
+   });
+   const routes=await Promise.all(["/api/ticker","/api/quotes","/api/sync-status","/admin"].map(get));
+   assert.deepEqual(routes.map(r=>r.status),[200,200,200,403]);
+   return routes.slice(0,3).map(r=>JSON.parse(r.body));
+  }finally{const done=once(app.server,"close");app.close();await done}
+ }
+ assert.deepEqual(await actualRoutes(engineJson,"json"),await actualRoutes(engineSql,"sqlite"));
  // Actual SQLite contents, native engine version, journal mode and row counts.
  const raw=new DatabaseSync(join(sqlDir,SQLITE_FILE),{readOnly:true});
  assert.equal(raw.prepare("PRAGMA journal_mode").get().journal_mode,"delete");

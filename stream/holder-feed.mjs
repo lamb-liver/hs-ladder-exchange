@@ -27,7 +27,32 @@ export function encryptHolder(secret,account,q,now=Date.now(),publisherHash=null
  if(publisherHash){const t=seal(payload,twitchKey(publisherHash,account.uid));record.twitchHash=twitchLookup(publisherHash,account.uid);record.twitchIv=t.iv;record.twitchData=t.data}
  return record;
 }
-export function holderFeed(secret,ledger,q,{publicKey="",clientId="",now=Date.now(),readModel}={}){
+function holderPublication(secret,ledger,q,{publicKey="",clientId="",now=Date.now(),readModel}={}){
  const auth=/^[A-Za-z0-9]{16,100}$/.test(clientId)&&/^[A-Za-z0-9_-]{43}$/.test(publicKey),publisherHash=auth?digest(publicKey).toString("hex"):null;
- return {version:1,clientId:auth?clientId:null,records:holderRows(ledger,q,now,readModel).map(a=>encryptHolder(secret,a,q,now,publisherHash))};
+ return {version:1,clientId:auth?clientId:null,*records(){
+  for(const a of holderRows(ledger,q,now,readModel))yield encryptHolder(secret,a,q,now,publisherHash);
+ }};
+}
+export function holderFeed(secret,ledger,q,options){
+ const {version,clientId,records}=holderPublication(secret,ledger,q,options);
+ return {version,clientId,records:[...records()]};
+}
+export const MAX_HOLDER_BYTES=1500000;
+export class HolderPayloadTooLargeError extends Error{
+ constructor(){super("個人持股資料超過 1.5 MB 上限");this.name="HolderPayloadTooLargeError"}
+}
+// Keep the complete version-1 snapshot contract. Stop encrypting more records
+// once the exact UTF-8 JSON size is known to exceed the receiver's limit.
+// No partial/chunked snapshot is ever returned or published.
+export function holderPublishBody(secret,ledger,q,options){
+ const {version,clientId,records}=holderPublication(secret,ledger,q,options),envelope=JSON.stringify({version,clientId,records:[]});
+ let bytes=Buffer.byteLength(envelope);
+ const parts=[];
+ for(const record of records()){
+  const json=JSON.stringify(record);
+  bytes+=Buffer.byteLength(json)+(parts.length?1:0);
+  if(bytes>MAX_HOLDER_BYTES)throw new HolderPayloadTooLargeError();
+  parts.push(json);
+ }
+ return envelope.slice(0,-2)+parts.join(",")+"]}";
 }

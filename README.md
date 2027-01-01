@@ -14,6 +14,8 @@ npm run dev
 
 維護者與 coding agent：請閱讀[架構重構交接、相容契約與測試重現](docs/refactor-handoff.md)，再修改核心估值、持久化、行情或公開同步。
 
+本機資料庫優化、舊 JSON 相容、離線遷移與回退：請參閱[資料持久化交接](docs/storage-handoff.md)。
+
 ## GitHub + Cloudflare Worker（保留每分鐘即時更新）
 1. 在自己的 GitHub 帳戶建立私人 repository，上傳本目錄內容。
 2. 在自己的 Cloudflare 帳戶中安裝並登入 Wrangler，或於 Workers & Pages 連接上述私有 GitHub repo。

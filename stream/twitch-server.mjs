@@ -12,6 +12,7 @@ import {selectedRewardUnits,selectedRewardProducts} from "./twitch-rewards.mjs";
 import {accountNames} from "./twitch-users.mjs";
 import {renderAdmin} from "./twitch-admin.mjs";
 import {dataDir} from "./data-dir.mjs";
+import {acquireDataLock} from "./data-dir-lock.mjs";
 import {regionalStatus} from "./regions.mjs";
 import {createStore} from "./store.mjs";
 import {createTwitchAuth} from "./twitch-auth.mjs";
@@ -24,7 +25,18 @@ import {readLocalPage,renderOverlayPage} from "./views/local-pages.mjs";
 export function createTwitchServer({dir=dataDir(),port=8789,fetchFn=(...args)=>fetch(...args),marketWorker=fetchLeaderboard,clock=Date.now}={}){
  const host="127.0.0.1",origin="http://localhost:"+port,redirect=origin+"/oauth/callback";
  const dashboardHtml=renderOverlayPage({mode:"local-live"}),holderOverlayHtml=renderOverlayPage({mode:"local-live",overlay:true}),quotesHtml=readLocalPage("quotes.html"),tickerHtml=readLocalPage("ticker.html"),trendHtml=readLocalPage("trend.html");
- const store=createStore(dir,{clock}),initial=store.readInitialState(),holderSecret=initial.holderSecret;
+ // Acquire before opening or recovering any storage. The guarded facade
+ // prevents a pending HTTP/poll continuation from writing after shutdown.
+ const lock=acquireDataLock(dir,{purpose:"twitch-server"});
+ let rawStore,closed=false;
+ try{
+ rawStore=createStore(lock.dir,{clock});
+ const store=Object.fromEntries(Object.entries(rawStore).map(([key,value])=>[key,
+  typeof value!=="function"?value:key==="isHealthy"?()=>!closed&&rawStore.isHealthy(): (...args)=>{
+   if(closed)throw Error("資料目錄已關閉，停止寫入。");
+   return rawStore[key](...args);
+  }]));
+ const initial=store.readInitialState(),holderSecret=initial.holderSecret;
  const controlKey=randomBytes(32).toString("base64url"),auth=createTwitchAuth({redirect,fetchFn}),engine=createMarketEngine({store,initial,worker:marketWorker,origin,clock}),sync=createPublicSync({store,initial,engine,fetchFn,clock});
  let rewards=[],timers=[];
  const sockets=createSocketManager({
@@ -105,13 +117,30 @@ export function createTwitchServer({dir=dataDir(),port=8789,fetchFn=(...args)=>f
   }catch(e){if(req.url?.startsWith("/oauth/callback"))revoke(callbackGeneration,"授權未完成，請重新登入");return reply(res,statusPage(e instanceof Error?e.message:"操作未完成"),400)}
  });
  function startTimers(){
-  if(timers.length)return;
+  if(closed||timers.length)return;
   engine.poll();timers.push(setInterval(engine.poll,60000),setInterval(sync.publish,20000),setInterval(async()=>{if(!auth.hasToken())return;const g=auth.getGeneration();try{await auth.ensureToken()}catch{revoke(g,"Twitch 認證失效，請重新授權")}},30*60*1000));
  }
  function stopTimers(){for(const t of timers)clearInterval(t);timers=[];sockets.stop()}
- return {server,origin,host,port,startTimers,stopTimers};
+ function closeStorage(){
+  if(closed)return;
+  closed=true;stopTimers();auth.invalidate(auth.getGeneration());rawStore.close?.();lock.release();
+ }
+ function close(){
+  closeStorage();
+  if(server.listening)server.close();
+ }
+ server.once("close",closeStorage);
+ return {server,origin,host,port,startTimers,stopTimers,close};
+ }catch(e){
+  rawStore?.close?.();lock.release();throw e;
+ }
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- try{const app=createTwitchServer();app.startTimers();app.server.listen(app.port,app.host,()=>console.log("NAGI Twitch 官方串接：請在瀏覽器開啟 "+app.origin+" ；OBS "+app.origin+"/overlay"))}
- catch(e){console.error(e.message);process.exit(1)}
+ try{
+  const app=createTwitchServer();
+  const shutdown=()=>{try{app.close();process.exit(0)}catch(e){console.error(e.message);process.exit(1)}};
+  process.once("SIGINT",shutdown);process.once("SIGTERM",shutdown);
+  app.server.once("error",e=>{console.error(e.message);try{app.close()}finally{process.exit(1)}});
+  app.startTimers();app.server.listen(app.port,app.host,()=>console.log("NAGI Twitch 官方串接：請在瀏覽器開啟 "+app.origin+" ；OBS "+app.origin+"/overlay"));
+ }catch(e){console.error(e.message);process.exit(1)}
 }
